@@ -19,7 +19,7 @@ public static class Geometry
         return ring.Double ? Math.Min(offset, Math.PI - offset) : offset;
     }
 
-    internal static Contact Nearest(Ring ring, double time, Vec p)
+    internal static Contact Nearest(Ring ring, double time, Vec p, double radialSpeed = 0)
     {
         var aperture = ring.Aperture(time);
         double local = Wrapped(p.Angle - aperture.Center);
@@ -31,29 +31,29 @@ public static class Geometry
             double radius = p.Length;
             Vec outward = radius > 0 ? p / radius : new(1, 0);
             if (radius < ring.Inner)
-                return Arc(ring, time, ring.Inner - radius, outward * -1, outward * ring.Inner);
+                return Arc(ring, time, ring.Inner - radius, outward * -1, outward * ring.Inner, outward * radialSpeed);
             if (radius > ring.Outer)
-                return Arc(ring, time, radius - ring.Outer, outward, outward * ring.Outer);
+                return Arc(ring, time, radius - ring.Outer, outward, outward * ring.Outer, outward * radialSpeed);
             return new(0, outward, Vec.Zero);
         }
 
         double center = p.Angle - local;
-        var left = Side(ring, p, center - half, -1, aperture.LeftRate);
-        var right = Side(ring, p, center + half, 1, aperture.RightRate);
+        var left = Side(ring, p, center - half, -1, aperture.LeftRate, radialSpeed);
+        var right = Side(ring, p, center + half, 1, aperture.RightRate, radialSpeed);
         return left.Distance <= right.Distance ? left : right;
     }
 
-    private static Contact Arc(Ring ring, double time, double distance, Vec normal, Vec surface)
-        => new(distance, normal, new Vec(-surface.Y, surface.X) * ring.SideRate(time, 0));
+    private static Contact Arc(Ring ring, double time, double distance, Vec normal, Vec surface, Vec radial)
+        => new(distance, normal, new Vec(-surface.Y, surface.X) * ring.SideRate(time, 0) + radial);
 
-    private static Contact Side(Ring ring, Vec p, double angle, int side, double rate)
+    private static Contact Side(Ring ring, Vec p, double angle, int side, double rate, double radialSpeed)
     {
         var axis = Vec.Polar(1, angle);
         var point = axis * Math.Clamp(Vec.Dot(p, axis), ring.Inner, ring.Outer);
         var separation = p - point;
         var distance = separation.Length;
         var normal = distance > 0 ? separation / distance : new Vec(-axis.Y, axis.X) * -side;
-        return new(distance, normal, new Vec(-point.Y, point.X) * rate, true);
+        return new(distance, normal, new Vec(-point.Y, point.X) * rate + axis * radialSpeed, true);
     }
 }
 
@@ -69,7 +69,7 @@ public static partial class Physics
         spec.Validate();
         if (spec.Bands is { } bands)
             return RunBands(spec, bands, captureMotion, cancellation);
-        if (spec.Variant == Variant.Cavern)
+        if (spec.Variant is Variant.Cavern or Variant.Sol)
             return RunCavern(spec, captureMotion, cancellation);
         int tickCount = (int)Math.Ceiling(spec.Duration * SimulationSpec.TickRate);
         var events = new List<SimulationEvent>();
@@ -209,32 +209,37 @@ public static partial class Physics
         return (first, low);
     }
 
-    private static double? ExitTime(Vec p, Vec v, double radius, double limit)
+    private static double? ExitTime(Vec p, Vec v, double radius, double limit, double radialSpeed = 0)
     {
         double c = Vec.Dot(p, p) - radius * radius;
-        double a = Vec.Dot(v, v);
-        if (a == 0 || c >= 0)
+        double a = Vec.Dot(v, v) - radialSpeed * radialSpeed;
+        if (c >= 0)
             return null;
         var end = p + v * limit;
-        if (Vec.Dot(end, end) < radius * radius)
+        double endRadius = radius + limit * radialSpeed;
+        if (Vec.Dot(end, end) < endRadius * endRadius)
             return null;
-        double b = Vec.Dot(p, v);
-        double root = Math.Sqrt(b * b - a * c);
+        double b = Vec.Dot(p, v) - radius * radialSpeed;
+        // A shrinking wall can cross the ball even when its radial speed exceeds the ball's speed.
+        if (a <= 0 && b <= 0)
+            return null;
+        double root = Math.Sqrt(Math.Max(0, b * b - a * c));
         double t = b >= 0 ? -c / (root + b) : (root - b) / a;
         return t <= limit ? t : null;
     }
 
     private static Hit? FirstContact(SimulationSpec spec, int tick, int index, Vec p, Vec v,
-        double time, double limit, double skin, Ring? moving = null)
+        double time, double limit, double skin, Ring? moving = null, double radialSpeed = 0)
     {
         var ring = moving ?? spec.Rings[index];
-        double bound = v.Length + ring.MaxEdgeSpeed;
+        double bound = v.Length + ring.MaxEdgeSpeed + Math.Abs(radialSpeed);
         if (bound < 1e-12)
             return null;
         double elapsed = 0;
         for (int iteration = 0; iteration < AdvanceBudget; iteration++)
         {
-            var contact = Geometry.Nearest(ring, time + elapsed, p + v * elapsed);
+            var wall = radialSpeed == 0 ? ring : ring with { Radius = ring.Radius + radialSpeed * elapsed };
+            var contact = Geometry.Nearest(wall, time + elapsed, p + v * elapsed, radialSpeed);
             double clearance = contact.Distance - spec.BallRadius;
             if (clearance <= 0)
                 throw new PhysicsException(spec.Seed, tick, $"Solid overlap at ring {ring.Id}.");

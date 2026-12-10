@@ -185,9 +185,10 @@ public static partial class Physics
         return (angle, time);
     }
 
-    private static double? EntryTime(Vec position, Vec velocity, double radius, double limit)
+    private static double? EntryTime(Vec position, Vec velocity, double radius, double limit, double radialSpeed = 0)
     {
-        double a = Vec.Dot(velocity, velocity), b = Vec.Dot(position, velocity);
+        double a = Vec.Dot(velocity, velocity) - radialSpeed * radialSpeed;
+        double b = Vec.Dot(position, velocity) - radius * radialSpeed;
         double c = Vec.Dot(position, position) - radius * radius;
         double discriminant = b * b - a * c;
         if (c <= 0 || a <= 0 || b >= 0 || discriminant < 0) return null;

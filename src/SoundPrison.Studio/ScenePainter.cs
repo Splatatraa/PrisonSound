@@ -29,6 +29,7 @@ public partial class ScenePainter : Node2D
     private Color glow = new("#9162fb");
     private bool diagnostics;
     private float[]? bassEnvelope;
+    private double[] solView = [];
     private readonly SystemFont font = new()
     {
         FontNames = ["Bahnschrift", "Segoe UI", "Arial"], FontWeight = 400
@@ -67,6 +68,7 @@ public partial class ScenePainter : Node2D
         if (!ReferenceEquals(replay, value))
         {
             replay = value;
+            solView = value?.Spec.Variant == Variant.Sol && value.Spec.SolEnvelopeRadius is null ? SolView(value) : [];
             effects.Clear();
             retired.Clear();
             counters.Clear();
@@ -84,7 +86,7 @@ public partial class ScenePainter : Node2D
                         finale = item;
                     if (value.Spec.Bands is not null && item.Kind is EventKind.BandCleared or EventKind.FinalEscape)
                         counters.Add((item.Time, item.Remaining));
-                    if (value.Spec.Variant == Variant.Cavern && item.Kind is
+                    if (value.Spec.Variant is (Variant.Cavern or Variant.Sol) && item.Kind is
                         EventKind.CavernPass or EventKind.CavernReturn or EventKind.FinalEscape)
                         counters.Add((item.Time, item.Remaining));
                     if (item.Kind is EventKind.BandExit or EventKind.CavernPass or EventKind.FinalEscape)
@@ -152,7 +154,15 @@ public partial class ScenePainter : Node2D
 
     private void Tint()
     {
-        (Color[] Colors, Color Glow) shades = visual.Theme switch
+        bool fixedSol = replay?.Spec.SolEnvelopeRadius is not null;
+        if (GetChildCount() > 0 && GetChild(0) is ColorRect plane)
+        {
+            plane.Material = fixedSol ? null : background;
+            plane.Color = fixedSol ? new Color("#090506") : Colors.White;
+        }
+        (Color[] Colors, Color Glow) shades = fixedSol
+            ? ([new("#a14124"), new("#812920"), new("#c26939")], new("#542314"))
+            : visual.Theme switch
         {
             "emerald" => ([new("#68dbab"), new("#afffd3"), new("#64aedc")], new("#37a581")),
             "night" => ([new("#6e84fc"), new("#92cafc"), new("#ad8dff")], new("#5e78ce")),
@@ -179,10 +189,13 @@ public partial class ScenePainter : Node2D
             Counter(remaining, initial, (float)pulse, hud);
         if (source.Spec.DisplayLayers is null)
             PaintRings(source, near, far);
-        if (source.Spec.BreakCavernRings)
+        if (source.Spec.BreakCavernRings && source.Spec.Variant == Variant.Cavern)
             PaintCavernFractures(source);
-        PaintRelease(source);
-        PaintEffects();
+        if (source.Spec.SolEnvelopeRadius is null)
+        {
+            PaintRelease(source);
+            PaintEffects();
+        }
         PaintBall(source, motion);
         if (diagnostics)
         {
@@ -217,6 +230,23 @@ public partial class ScenePainter : Node2D
 
     private void Camera(Replay source, Motion motion)
     {
+        if (source.Spec.SolEnvelopeRadius is not null)
+        {
+            camera = Vec.Zero;
+            center = bounds * 0.5f;
+            scale = (float)(bounds.X * 0.21 / source.Spec.Rings[0].Inner);
+            return;
+        }
+        if (source.Spec.Variant == Variant.Sol)
+        {
+            double frame = Math.Min(time * 60, solView.Length - 1);
+            int left = (int)frame, right = Math.Min(left + 1, solView.Length - 1);
+            double view = solView[left] + (solView[right] - solView[left]) * (frame - left);
+            camera = Vec.Zero;
+            center = bounds * 0.5f;
+            scale = (float)(bounds.X * 0.45 / view);
+            return;
+        }
         if (source.Spec.BreakCavernRings)
         {
             CameraCavern(source, motion);
@@ -251,6 +281,27 @@ public partial class ScenePainter : Node2D
             float amount = unit * (float)(Math.Clamp(visual.Shake, 0, 1.5) * 6 * Math.Exp(-age * 15));
             center += new Vector2(Mathf.Sin((float)age * 102), Mathf.Cos((float)age * 76)) * amount;
         }
+    }
+
+    private static double[] SolView(Replay source)
+    {
+        const int fps = 60;
+        var view = new double[(int)Math.Ceiling(source.Spec.Duration * fps) + 1];
+        double nominal = source.Spec.Rings[0].Inner * (source.Spec.SolConstantSpeed ? 2.70 : 1.52);
+        double safety = source.Spec.BallRadius * 1.28 + source.Spec.MaximumSpeed / fps;
+        for (int frame = 0; frame < view.Length; frame++)
+        {
+            var p = source.At(Math.Min(source.Spec.Duration, frame / (double)fps)).Position;
+            view[frame] = Math.Max(nominal, Math.Max(Math.Abs(p.X), Math.Abs(p.Y) * 0.5625) + safety);
+        }
+
+        double outward = Math.Exp(-1.4 / fps), inward = Math.Exp(-0.83 / fps);
+        // Work backward from excursions so playback and random seeks share the same anticipation.
+        for (int i = view.Length - 2; i >= 0; i--)
+            view[i] = Math.Max(view[i], view[i + 1] * outward);
+        for (int i = 1; i < view.Length; i++)
+            view[i] = Math.Max(view[i], view[i - 1] * inward);
+        return view;
     }
 
     private void CameraCavern(Replay source, Motion motion)
@@ -359,6 +410,8 @@ public partial class ScenePainter : Node2D
     private (int First, int Last) VisibleRings(Replay source)
     {
         int first = 0, last = source.Spec.Rings.Length;
+        if (source.Spec.Variant == Variant.Sol)
+            return (last - Remaining(last), last);
         if (last < 200)
             return (first, last);
         double lowRadius = Math.Max(0, camera.Length - bounds.Length() / (2 * scale));
@@ -374,13 +427,22 @@ public partial class ScenePainter : Node2D
         var rings = source.Spec.Rings;
         var origin = Project(Vec.Zero);
         float lastRadius = -1_000;
+        bool sol = source.Spec.Variant == Variant.Sol;
+        bool fixedSol = source.Spec.SolEnvelopeRadius is not null;
+        float visibleCorner = bounds.Length() / 2;
         int piecesAllowed = 320;
         for (int i = first; i < last && piecesAllowed > 0; i++)
         {
-            var ring = rings[i];
+            var ring = sol ? source.SolWall(i, time) : rings[i];
             var color = palette[i % palette.Length];
             float radius = (float)(ring.Radius * scale);
-            if (radius < 1 || (radius - lastRadius < 1.75f * unit && i != last - 1))
+            if (sol)
+            {
+                if (ring.Inner * scale > visibleCorner)
+                    break;
+                color = Alpha(color.Lightened(i == first ? 0.24f : 0.04f), i == first ? 1 : 0.75f);
+            }
+            if (radius < 1 || (!sol && radius - lastRadius < 1.75f * unit && i != last - 1))
                 continue;
             float fade = 1;
             if (retired.TryGetValue(ring.Id, out var item))
@@ -393,7 +455,20 @@ public partial class ScenePainter : Node2D
             }
             if (ring.ChainCount > 0)
                 color = color.Lightened(.24f);
-            float stroke = (float)Math.Clamp(ring.Thickness * scale * visual.RingWidth, unit * 0.85, unit * 4.8);
+            float stroke = sol
+                ? (float)Math.Clamp(ring.Thickness * scale * visual.RingWidth, unit, unit * (i == first ? 5.5 : 3.4))
+                : (float)Math.Clamp(ring.Thickness * scale * visual.RingWidth, unit * 0.85, unit * 4.8);
+            if (fixedSol)
+            {
+                stroke = Math.Max(1, (float)(ring.Thickness * scale));
+                if (i == first)
+                    color = new Color("#eda15f");
+            }
+            else if (source.Spec.SolConstantSpeed && rings.Length > 1)
+            {
+                int neighbor = i == 0 ? 1 : i - 1;
+                stroke = (float)(0.5 * Math.Abs(rings[i].Radius - rings[neighbor].Radius) * scale);
+            }
             double opening = ring.Width(time);
             double start = ring.Angle(time) + opening / 2;
             int arcs = ring.Double ? 2 : 1;
@@ -403,7 +478,11 @@ public partial class ScenePainter : Node2D
             {
                 float begin = (float)(start + part * Math.Tau / arcs), end = (float)(begin + arc);
                 if (visual.Glow > 0.01)
-                    DrawArc(origin, radius, begin, end, segments, Alpha(color, (float)visual.Glow * 0.13f * fade), stroke + 7 * unit, true);
+                {
+                    float glowWidth = fixedSol ? Math.Min(1.35f * unit, stroke * 0.4f)
+                        : source.Spec.SolConstantSpeed ? Math.Min(7 * unit, stroke * 0.30f) : 7 * unit;
+                    DrawArc(origin, radius, begin, end, segments, Alpha(color, (float)visual.Glow * 0.13f * fade), stroke + glowWidth, true);
+                }
                 DrawArc(origin, radius, begin, end, segments, Alpha(color, 0.83f * fade), stroke, true);
                 if (ring.ChainCount > 0)
                 {
@@ -421,6 +500,12 @@ public partial class ScenePainter : Node2D
         var point = Project(motion.Position);
         float freedom = (float)Freedom();
         float size = (float)(source.Spec.BallRadius * scale);
+        if (source.Spec.SolEnvelopeRadius is not null)
+        {
+            DrawCircle(point, size + 1.6f * unit, new Color(1, 0.60f, 0.34f, 0.18f), true, -1, true);
+            DrawCircle(point, size, new Color("#ffdda9"), true, -1, true);
+            return;
+        }
         if (!source.Spec.BreakCavernRings)
             size = Math.Clamp(size, (4.2f + 2.3f * freedom) * unit, 12 * unit);
         const int steps = 21;
@@ -516,7 +601,8 @@ public partial class ScenePainter : Node2D
             var color = palette[Math.Abs(item.RingId % palette.Length)];
             bool impact = item.Kind == EventKind.Impact;
             bool final = item.Kind == EventKind.FinalEscape;
-            double length = impact ? 0.26 : final ? 1.55 : 0.79;
+            bool sol = replay?.Spec.Variant == Variant.Sol;
+            double length = impact ? 0.26 : final ? 1.55 : sol ? 0.30 : 0.79;
             if (age > length) continue;
             float alpha = (float)Math.Pow(1 - age / length, 2);
             var location = Project(item.Position);
@@ -528,7 +614,7 @@ public partial class ScenePainter : Node2D
             if (diagnostics && impact)
                 DrawLine(location, location + new Vector2((float)item.Normal.X, (float)item.Normal.Y) * 32 * unit,
                     new Color("#72fdce"), 2 * unit, true);
-            int count = (int)Math.Clamp((final ? 39 : impact ? 5 : 17) * visual.Particles, 0, 60);
+            int count = (int)Math.Clamp((final ? 39 : impact ? 5 : sol ? 6 : 17) * visual.Particles, 0, 60);
             var rng = new RandomStream(unchecked((ulong)(item.Tick * 1307L + item.RingId * 469L + (int)item.Kind)));
             for (int j = 0; j < count; j++)
             {
@@ -543,9 +629,12 @@ public partial class ScenePainter : Node2D
     private void Counter(int remaining, int initial, float pulse, float opacity)
     {
         // The counter stays in screen space while the camera follows the final escape.
-        var at = bounds * new Vector2(0.49f, 0.455f) - new Vector2(0, 29 * unit);
+        bool fixedSol = replay?.Spec.SolEnvelopeRadius is not null;
+        var at = fixedSol ? bounds * 0.5f : replay?.Spec.Variant == Variant.Sol
+            ? bounds * new Vector2(0.5f, 0.15f)
+            : bounds * new Vector2(0.49f, 0.455f) - new Vector2(0, 29 * unit);
         string text = remaining.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        int size = Math.Max(10, (int)((73 + 7 * pulse) * unit));
+        int size = Math.Max(10, (int)((fixedSol ? 66 : 73 + 7 * pulse) * unit));
         float width = font.GetStringSize(text, fontSize: size).X;
         var position = at + new Vector2(-width / 2, size * 0.31f);
         DrawString(font, position + new Vector2(0, 2 * unit), text, fontSize: size,

@@ -141,7 +141,7 @@ public partial class StudioPanel : Control
         seed = Edit(page, "Seed de recherche", "1");
         rings = Number(page, "Anneaux", 1, 5000, 24);
         variant = Choice(page, "Variante", ["Classique", "Rotation alternée", "Résistance variable", "Réaction en chaîne",
-            "Résonance musicale", "Ouverture mobile", "Double ouverture", "Prison à bandes", "Caverne"], (int)Variant.Cavern);
+            "Résonance musicale", "Ouverture mobile", "Double ouverture", "Prison à bandes", "Caverne", "Sol"], (int)Variant.Cavern);
         layers = Number(page, "Couches visuelles", 6, 105000, 5000);
         length = Number(page, "Durée (s)", 5, 120, 14);
         candidates = Number(page, "Candidats", 1, 10000, 10000);
@@ -150,6 +150,12 @@ public partial class StudioPanel : Control
             bool cavern = index == (int)Variant.Cavern;
             candidates.MaxValue = index == (int)Variant.Bands ? 1000 : 10000;
             candidates.Value = cavern ? 10000 : 1000;
+            if (index == (int)Variant.Sol)
+            {
+                length.Value = 61;
+                rings.Value = 60;
+                candidates.Value = 6000;
+            }
             opening.Value = cavern ? 120 : 60;
             closing.Value = cavern ? 350 : 240;
         };
@@ -511,7 +517,9 @@ public partial class StudioPanel : Control
             time = Math.Clamp(playhead, 0, replay.Spec.Duration);
             timeline.MaxValue = replay.Spec.Duration;
             timeline.SetValueNoSignal(time);
-            status.Text = $"Seed {replay.Spec.Seed} · {replay.Events.Count(item => item.Kind is EventKind.Crossing or EventKind.BandCleared or EventKind.CavernPass)} franchissements";
+            int crossings = replay.Events.Count(item => item.Kind is EventKind.Crossing or EventKind.BandCleared or EventKind.CavernPass ||
+                replay.Spec.Variant == Variant.Sol && item.Kind == EventKind.FinalEscape);
+            status.Text = $"Seed {replay.Spec.Seed} · {crossings} franchissements";
             UpdateVisual();
             playing = resume && time < replay.Spec.Duration;
             if (playing) PlaySound();

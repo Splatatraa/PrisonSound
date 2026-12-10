@@ -29,6 +29,8 @@ public static class Search
             return GenerateBands(options, seed, music, tuning);
         if (options.Variant == Variant.Cavern)
             return GenerateCavern(options, seed, music, tuning);
+        if (options.Variant == Variant.Sol)
+            return GenerateSol(options, seed, music, tuning);
         var random = new RandomStream(seed);
         double velocity = random.Between(160, 300) * tuning.Speed;
         double phase = random.Between(0, Math.Tau);
@@ -76,6 +78,54 @@ public static class Search
             Position = Vec.Polar(random.Between(0, 12), phase + 1.3), Velocity = Vec.Polar(velocity, phase),
             MinimumSpeed = velocity * 0.82, MaximumSpeed = velocity * 1.5, Friction = tuning.Friction,
             Restitution = tuning.Restitution, Gravity = new(tuning.GravityX, tuning.GravityY)
+        };
+    }
+
+    private static SimulationSpec GenerateSol(SearchOptions options, ulong seed, MusicalMark[] music, PhysicsSettings tuning)
+    {
+        var random = new RandomStream(seed);
+        double ball = tuning.BallRadius * 0.25;
+        double inner = 42;
+        double thickness = 0.52;
+        double startRadius = inner + thickness / 2;
+        double pitch = thickness + Math.Max(2.08, 2.25 * tuning.Spacing) * ball;
+        double speed = ball * random.Between(63, 83) * tuning.Speed;
+        double phase = random.Between(-Math.PI, Math.PI);
+        const double referenceSpin = 0.6360275408623545;
+        double spin = referenceSpin * tuning.Rotation;
+        var rings = new Ring[options.Rings];
+        int group = 0;
+        double drift = 0, arrival = 0;
+        for (int i = 0; i < rings.Length; i++)
+        {
+            if (group == 0)
+            {
+                group = (int)random.Between(39, 55);
+                phase += random.Between(1.55, 2.55) * (random.Unit() < 0.5 ? -1 : 1);
+                drift = random.Between(0.004, 0.008) * (spin > 0 ? 1 : -1);
+                arrival = (i + Math.Min(group, rings.Length - i) * 0.5) * options.Duration / rings.Length;
+            }
+            double radius = startRadius + i * pitch;
+            double width = Math.Max(2 * Math.Asin(1.08 * ball / (inner * 0.67)),
+                random.Between(0.42, 0.51) * tuning.Opening);
+            double rate = spin * (1 + random.Between(-0.0012, 0.0012));
+            double corner = inner / 0.42 * Math.Sqrt(1 + 256.0 / 81);
+            double firstVisible = Math.Max(0, radius - thickness * 1.5 - corner);
+            double forecast = firstVisible * options.Duration / (pitch * rings.Length);
+            rings[i] = new(i, radius, thickness, phase + random.Between(-0.068, 0.068) +
+                (spin - rate) * arrival + rate * forecast, rate, width);
+            phase += drift;
+            group--;
+        }
+        double launch = random.Between(-Math.PI, Math.PI);
+        return new()
+        {
+            Seed = seed, Variant = Variant.Sol, BreakCavernRings = true, SolConstantSpeed = true,
+            SolEnvelopeRadius = inner, Duration = options.Duration,
+            Rings = rings, Music = music, BallRadius = ball,
+            Position = Vec.Polar(inner * random.Between(0.45, 0.82), random.Between(-Math.PI, Math.PI)),
+            Velocity = Vec.Polar(speed, launch), MinimumSpeed = speed * 0.95, MaximumSpeed = speed * 1.26,
+            Gravity = new(tuning.GravityX, tuning.GravityY), Restitution = tuning.Restitution, Friction = tuning.Friction
         };
     }
 
@@ -184,12 +234,17 @@ public static class Search
             try
             {
                 var result = Physics.Run(spec, false, cancellation);
-                worked[i] = options.Variant == Variant.Cavern ? RateCavern(result, options) : Rate(result, options);
+                worked[i] = options.Variant switch
+                {
+                    Variant.Cavern => RateCavern(result, options),
+                    Variant.Sol => RateSol(result, options),
+                    _ => Rate(result, options)
+                };
                 if (options.Variant == Variant.Cavern && options.StrictTiming &&
                     (worked[i].Rejection is "Progression ou évasion hors fenêtre" or "Évasion hors repère musical") &&
                     RetuneCavern(result, options) is { } retimed)
                     worked[i] = RateCavern(Physics.Run(retimed, false, cancellation), options);
-                if (options.Variant is not (Variant.Bands or Variant.Cavern) && options.StrictTiming && worked[i].Candidate is null &&
+                if (options.Variant is not (Variant.Bands or Variant.Cavern or Variant.Sol) && options.StrictTiming && worked[i].Candidate is null &&
                     Retune(result, options.MaximumProgressGap) is { } alternative)
                     worked[i] = Rate(Physics.Run(alternative, false, cancellation), options);
             }
@@ -213,6 +268,58 @@ public static class Search
         var rejected = worked.Where(item => item.Rejection is not null).GroupBy(item => item.Rejection!)
             .OrderBy(group => group.Key).ToDictionary(group => group.Key, group => group.Count());
         return new(selected.ToArray(), ranked.Length, rejected, watch.Elapsed.TotalSeconds);
+    }
+
+    private static (Candidate?, string?) RateSol(Replay replay, SearchOptions options)
+    {
+        var passes = replay.Events.Where(e => e.Kind is EventKind.CavernPass or EventKind.FinalEscape).ToArray();
+        var final = passes.LastOrDefault(e => e.Kind == EventKind.FinalEscape);
+        if (passes.Length == 0 || final is null && (options.StrictTiming || options.RequireFinal))
+            return (null, "Évasion Sol absente");
+
+        var bursts = new List<int>();
+        int count = 0, traps = 0;
+        double previous = 0, biggestPause = 0;
+        bool bounced = false;
+        foreach (var cue in replay.Events)
+        {
+            if (cue.Kind == EventKind.Impact)
+                bounced = true;
+            if (cue.Kind is not (EventKind.CavernPass or EventKind.FinalEscape))
+                continue;
+            double pause = cue.Time - previous;
+            if (count > 0 && (bounced || pause > 0.85))
+            {
+                bursts.Add(count);
+                count = 0;
+                if (bounced && pause >= 0.8)
+                    traps++;
+            }
+            previous = cue.Time;
+            biggestPause = Math.Max(biggestPause, pause);
+            bounced = false;
+            count++;
+        }
+        bursts.Add(count);
+
+        int goodBursts = bursts.Count(n => n is >= 5 and <= 15);
+        double target = options.Duration - 1;
+        double end = final?.Time ?? options.Duration;
+        double error = Math.Abs(end - target);
+        bool longCut = options.Duration >= 45;
+        if (options.StrictTiming && (goodBursts < (longCut ? 2 : 1) ||
+            traps < (longCut ? 2 : 1) || biggestPause > options.Duration * 0.34 ||
+            bursts.Max() > 15 || error > (longCut ? 0.8 : 2.0)))
+            return (null, "Rafales, pièges ou évasion hors fenêtre");
+
+        double[] signature = Enumerable.Range(1, 12)
+            .Select(i => passes.Count(e => e.Time <= options.Duration * i / 12) / (double)replay.Spec.Rings.Length)
+            .ToArray();
+        var score = new Score(Math.Exp(-error * 3), Math.Exp(-biggestPause / (options.Duration * 0.4)),
+            bursts.Where(n => n is >= 5 and <= 15).Sum() / (double)passes.Length,
+            final is null ? 0 : Math.Exp(-error), 1 - passes[0].Time / options.Duration,
+            Math.Min(1, traps / 3.0), bursts.Max() <= 15 ? 1 : 0);
+        return (new(replay.Spec.Seed, replay.Spec, score, passes[0].Time, end, replay.Events.Length, signature), null);
     }
 
     public static bool MatchesCavernEdit(Replay replay, SearchOptions options) => RateCavern(replay, options).Item1 is not null;
