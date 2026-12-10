@@ -1,0 +1,11 @@
+.tools/
+.dotnet/
+.nuget/
+**/bin/
+**/obj/
+**/.godot/
+outputs/
+dist/
+work/
+*.partial
+*.sqlite*

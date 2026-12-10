@@ -1,0 +1,25 @@
+config_version=5
+
+[application]
+config/name="Sound Prison Studio"
+run/main_scene="res://Main.tscn"
+config/features=PackedStringArray("4.7", "C#", "GL Compatibility")
+
+[display]
+window/size/viewport_width=1320
+window/size/viewport_height=840
+window/size/min_width=920
+window/size/min_height=640
+window/vsync/vsync_mode=0
+
+[dotnet]
+project/assembly_name="SoundPrison.Studio"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/default_filters/use_nearest_mipmap_filter=false
+environment/defaults/default_clear_color=Color(0.037, 0.027, 0.062, 1)
+
+[debug]
+file_logging/enable_file_logging=false
