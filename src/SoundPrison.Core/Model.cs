@@ -18,7 +18,7 @@ public readonly record struct Vec(double X, double Y)
     public static Vec operator /(Vec p, double scale) => p * (1 / scale);
 }
 
-public enum Variant { Classic, Alternating, Resistance, Chain, Resonance, Mobile, DoubleOpening, Bands, Cavern }
+public enum Variant { Classic, Alternating, Resistance, Chain, Resonance, Mobile, DoubleOpening, Bands, Cavern, Sol }
 public enum EventKind
 {
     Impact, Crossing, Chain, FinalEscape, GateOpening, GateClosing, GateClosed, BandExit, BandReturn, BandCleared,
@@ -32,6 +32,8 @@ public record GateSpan(int Tick, int Band, double Angle, double From, double To)
 }
 
 public record BandSettings(int[] Layers, double[] Targets);
+
+public readonly record struct SolArrival(int Tick, double Contraction);
 
 public record Ring(int Id, double Radius, double Thickness, double Phase, double AngularSpeed,
     double GapWidth, bool Double = false, double Breathing = 0, double Wobble = 0,
@@ -90,6 +92,13 @@ public record SimulationSpec
     public int? CavernLayers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool BreakCavernRings { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SolConstantSpeed { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? SolEnvelopeRadius { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SolArrival[]? SolArrivals { get; init; }
+    [JsonIgnore] internal bool SolTightEnvelope => SolEnvelopeRadius == Rings[0].Inner;
     [JsonIgnore] public int? DisplayLayers => CavernLayers ?? Bands?.Layers.Sum();
 
     public Ring CavernWall(int depth) => BreakCavernRings && depth + 1 < Rings.Length
@@ -139,8 +148,31 @@ public record SimulationSpec
             Rings.Length > 8 || Rings.Where((ring, i) => ring.Id != i || ring.Double || ring.Breathing != 0 ||
                 Math.Abs(ring.AngularSpeed) <= Math.Abs(ring.Wobble * ring.WobbleRate) || ring.ChainCount != 0 ||
                 BreakCavernRings && ring.GapWidth >= Math.PI).Any()
-            : CavernLayers is not null || BreakCavernRings)
+            : CavernLayers is not null || BreakCavernRings && Variant != Variant.Sol)
             throw new ArgumentException("Invalid continuous cavern geometry or layer count.");
+        if (SolConstantSpeed && (Variant != Variant.Sol || Velocity.Length <= 0))
+            throw new ArgumentException("La vitesse constante est réservée à Sol avec une vitesse initiale positive.");
+        if (SolArrivals is { } arrivals &&
+            (Variant != Variant.Sol || !SolTightEnvelope || !SolConstantSpeed || arrivals.Length < 2 ||
+             arrivals[0] != new SolArrival(0, 0) ||
+             arrivals.Any(cue => !double.IsFinite(cue.Contraction) || cue.Tick < 0 || cue.Tick > Duration * TickRate) ||
+             arrivals[^1].Contraction >= Rings[^1].Inner - BallRadius ||
+             arrivals.Zip(arrivals.Skip(1)).Any(pair => pair.Second.Tick <= pair.First.Tick ||
+                 pair.Second.Contraction < pair.First.Contraction ||
+                 (pair.Second.Contraction - pair.First.Contraction) * TickRate >
+                     2 * Velocity.Length * (pair.Second.Tick - pair.First.Tick))))
+            throw new ArgumentException("Invalid Sol arrival schedule.");
+        if (SolEnvelopeRadius is { } envelope &&
+            (!SolConstantSpeed || !double.IsFinite(envelope) ||
+             (!SolTightEnvelope && envelope <= Rings[0].Outer + 2 * BallRadius) ||
+             envelope > Rings[0].Inner / 0.42 ||
+             Rings.Any(ring => SolTightEnvelope && ring.Wobble != 0 ||
+                 ring.GapWidth < 2 * Math.Asin(1.06 * BallRadius / Physics.SolMinimumInner(this)))))
+            throw new ArgumentException("L’enveloppe Sol doit tenir dans le cadre et laisser passer la bille.");
+        if (Variant == Variant.Sol && (!BreakCavernRings || Rings.Where((ring, i) =>
+            ring.Id != i || ring.Double || ring.Breathing != 0 || ring.ChainCount != 0 ||
+            ring.GapWidth >= Math.PI).Any()))
+            throw new ArgumentException("Sol nécessite des anneaux individuels et ordonnés.");
         if (Music.Any(mark => !double.IsFinite(mark.Time) || mark.Time < 0 || mark.Strength < 1) ||
             Music.Zip(Music.Skip(1)).Any(pair => pair.First.Time > pair.Second.Time))
             throw new ArgumentException("Music marks must be finite and sorted.");
@@ -154,21 +186,77 @@ public record SimulationEvent(int Tick, double Subtick, EventKind Kind, int Ring
 }
 
 public record Motion(double Start, Vec Position, Vec Velocity);
+public record RadialMove(int Tick, double From, double To);
+
 public record Replay(int Version, SimulationSpec Spec, Motion[] Motion, SimulationEvent[] Events,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateSpan[]? Gates = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateSpan[]? Gates = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RadialMove[]? RadialMoves = null)
 {
     public const int BandVersion = 2;
     public const int ContinuousCavernVersion = 3;
     public const int CurrentVersion = 4;
+    public const int SolVersion = 5;
+
+    public double ContractionAt(double time)
+    {
+        if (RadialMoves is not { Length: > 0 } moves)
+            return 0;
+        double tick = time * SimulationSpec.TickRate;
+        int low = 0, high = moves.Length;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (moves[middle].Tick <= tick)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        if (low == 0) return 0;
+        var move = moves[low - 1];
+        double progress = Math.Clamp(tick - move.Tick, 0, 1);
+        double fraction = Spec.SolEnvelopeRadius is null ? progress * progress * (3 - 2 * progress) : progress;
+        return move.From + (move.To - move.From) * fraction;
+    }
+
+    public Ring SolWall(int index, double time)
+    {
+        var ring = Spec.Rings[index];
+        if (Spec.SolTightEnvelope)
+        {
+            double threshold = Physics.SolSpinOffset(Spec, ring);
+            if (threshold > 0)
+            {
+                var moves = RadialMoves!;
+                int low = 0, high = moves.Length;
+                while (low < high)
+                {
+                    int mid = (low + high) / 2;
+                    if (moves[mid].To < threshold) low = mid + 1;
+                    else high = mid;
+                }
+
+                double delay = time;
+                if (low < moves.Length)
+                {
+                    var move = moves[low];
+                    double start = (move.Tick + (threshold - move.From) / (move.To - move.From)) / SimulationSpec.TickRate;
+                    delay = Math.Min(time, start);
+                }
+                ring = ring with { Phase = ring.Phase - delay * ring.AngularSpeed };
+            }
+        }
+        return Physics.SolWall(ring, Spec.BallRadius, ContractionAt(time));
+    }
     public string Hash() => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, StudioJson.Options)));
 
     public void Validate()
     {
         Spec.Validate();
-        int expectedVersion = Spec.Variant == Variant.Cavern
+        int expectedVersion = Spec.Variant == Variant.Sol ? SolVersion : Spec.Variant == Variant.Cavern
             ? Spec.BreakCavernRings ? CurrentVersion : ContinuousCavernVersion
             : Spec.Bands is null ? 1 : BandVersion;
-        if (Version != expectedVersion || Motion.Length == 0 || Motion[0].Start != 0 ||
+        if ((RadialMoves is not null) != (Spec.Variant == Variant.Sol) ||
+            Version != expectedVersion || Motion.Length == 0 || Motion[0].Start != 0 ||
             (Motion[0].Position - Spec.Position).Length > 1e-8)
             throw new InvalidDataException("Rejeu absent, incomplet ou incompatible.");
         Motion? before = null;
@@ -177,6 +265,8 @@ public record Replay(int Version, SimulationSpec Spec, Motion[] Motion, Simulati
             if (!double.IsFinite(segment.Start) || segment.Start < 0 || segment.Start > Spec.Duration ||
                 !segment.Position.Finite || !segment.Velocity.Finite || segment.Velocity.Length > Spec.MaximumSpeed * 1.0000001)
                 throw new InvalidDataException("Rejeu hors limites.");
+            if (Spec.SolConstantSpeed && Math.Abs(segment.Velocity.Length - Spec.Velocity.Length) > 1e-7)
+                throw new InvalidDataException("La vitesse de Sol doit rester constante.");
             if (before is { } previous)
             {
                 var elapsed = segment.Start - previous.Start;
@@ -193,7 +283,15 @@ public record Replay(int Version, SimulationSpec Spec, Motion[] Motion, Simulati
             ValidateBands(bands);
             return;
         }
-        if (Spec.Variant == Variant.Cavern)
+        if (Spec.SolEnvelopeRadius is not null)
+        {
+            var expected = Physics.Run(Spec);
+            if (!Motion.SequenceEqual(expected.Motion) || !Events.SequenceEqual(expected.Events) ||
+                !RadialMoves!.SequenceEqual(expected.RadialMoves!))
+                throw new InvalidDataException("Le rejeu Sol ne correspond pas aux passages physiques et à l’enveloppe.");
+            return;
+        }
+        if (Spec.Variant is Variant.Cavern or Variant.Sol)
         {
             ValidateCavern();
             return;
@@ -235,6 +333,41 @@ public record Replay(int Version, SimulationSpec Spec, Motion[] Motion, Simulati
         bool exposed = false, entering = false, final = false;
         if (Gates is not null)
             throw new InvalidDataException("La caverne dérive ses ouvertures de la géométrie des anneaux.");
+        if (RadialMoves is { } moves)
+        {
+            int previousTick = -1, passed = 0, cursor = 0, motionCursor = 0;
+            double offset = 0;
+            foreach (var move in moves)
+            {
+                double start = move.Tick / (double)SimulationSpec.TickRate;
+                double end = (move.Tick + 1.0) / SimulationSpec.TickRate;
+                while (cursor < Events.Length && Events[cursor].Time <= start)
+                {
+                    if (Events[cursor].Kind is EventKind.CavernPass or EventKind.FinalEscape)
+                        passed++;
+                    cursor++;
+                }
+
+                if (passed == 0 || passed >= Spec.Rings.Length ||
+                    move.Tick <= previousTick || end > Spec.Duration + 1e-10 ||
+                    move.From != offset || !double.IsFinite(move.To) || move.To <= move.From ||
+                    move.To - move.From > Physics.SolStepLimit(Spec) + 1e-9 ||
+                    move.To > Physics.SolTarget(Spec, passed) + 1e-9)
+                    throw new InvalidDataException("Resserrement Sol hors limites.");
+
+                double reach = Math.Max(At(start).Position.Length, At(end).Position.Length);
+                while (motionCursor < Motion.Length && Motion[motionCursor].Start < end)
+                {
+                    var segment = Motion[motionCursor++];
+                    if (segment.Start >= start)
+                        reach = Math.Max(reach, segment.Position.Length);
+                }
+                if (reach + Spec.BallRadius >= Spec.Rings[passed].Inner - move.To)
+                    throw new InvalidDataException("Une paroi Sol en mouvement recouvre la bille.");
+                previousTick = move.Tick;
+                offset = move.To;
+            }
+        }
         foreach (var item in Events)
         {
             if (!double.IsFinite(item.Time) || item.Time < last || item.Time > Spec.Duration + 1e-10 ||
@@ -242,7 +375,7 @@ public record Replay(int Version, SimulationSpec Spec, Motion[] Motion, Simulati
                 !double.IsFinite(item.Intensity) || (At(Math.Min(item.Time, Spec.Duration)).Position - item.Position).Length > 1e-6 ||
                 item.RingId < 0 || item.RingId >= Spec.Rings.Length)
                 throw new InvalidDataException("Événement de caverne hors limites.");
-            var ring = Spec.Rings[item.RingId];
+            var ring = RadialMoves is null ? Spec.Rings[item.RingId] : SolWall(item.RingId, item.Time);
             switch (item.Kind)
             {
                 case EventKind.CavernEntering when !final && !entering && item.RingId == depth &&

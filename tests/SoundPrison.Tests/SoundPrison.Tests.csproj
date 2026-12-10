@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/SoundPrison.Pipeline/SoundPrison.Pipeline.csproj" />
+    <None Include="../../presets/sol-cadre-fixe-61.json" Link="sol-cadre-fixe-61.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

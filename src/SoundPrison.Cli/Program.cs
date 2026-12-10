@@ -11,6 +11,7 @@ if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
         Sound Prison Studio
           doctor
           simulate --seed 42 --rings 24 --output replay.json
+          simulate --spec presets/sol-cadre-fixe-61.json --output outputs/sol-replay.json
           search   --seed 42 --candidates 1000 --output search.json
           render   --replay replay.json --output outputs/render
           demo     --output outputs/demo
@@ -25,7 +26,7 @@ if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
         Options: --job config.json --duration 65 --width 1080 --height 1920 --fps 60
                  --capture pipe|png --encoder libx264|h264_nvenc --source track.wav
                  --music-seed 63 --replay replay.json --workers 4
-                 --variant Cavern|Bands|Chain --layers 5000 --wall Marked|Light|Deep
+                 --variant Sol|Cavern|Bands|Chain --layers 5000 --wall Marked|Light|Deep
                  --offset seconds --release-at seconds (repère dans l'extrait)
                  --relaxed --theme violet|night|emerald|obsidian
         """);
@@ -62,7 +63,7 @@ try
     bool cavern = variant == Variant.Cavern;
     var search = new SearchOptions(options.Ulong("seed", 1),
         options.Int("candidates", cavern ? 10000 : command is "demo" or "search" ? 1000 : 500), options.Int("rings", 24),
-        options.Double("duration", cavern ? replaySpec?.Duration ?? 60 : 65), variant, options.Int("workers", 4), 3,
+        options.Double("duration", variant == Variant.Sol ? replaySpec?.Duration ?? 61 : cavern ? replaySpec?.Duration ?? 60 : 65), variant, options.Int("workers", 4), 3,
         !options.Has("relaxed"), RequireFinal: !options.Has("no-final"), Layers: options.Int("layers", 5000),
         ReleaseAt: options.Has("release-at") ? options.Double("release-at", 52) : null);
     var visual = new VisualSettings(options.Get("theme", "violet"), options.Double("glow", 0.8), options.Double("particles", 0.8),

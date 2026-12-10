@@ -16,6 +16,11 @@ var cases = new (string Name, Action Run)[]
     ("sample clock and reproducible music", Audio),
     ("band cycles, safe closure and wall audio", Bands),
     ("continuous cavern, missed openings, returns and timed wall audio", Cavern),
+    ("Sol grazing door after five exits and cumulative wall movement", SolGrazing),
+    ("Sol keeps speed and leaves a closed wall after grazing", SolConstantSpeed),
+    ("Sol moving doors keep a true final crossing within the invisible envelope", SolMovingDoors),
+    ("Sol starts hidden rings continuously and keeps the nominal envelope", SolDeferredSpin),
+    ("Sol preset clears all rings at 61 seconds with a visible finale", SolScheduledFinale),
     ("missed gate and return preserve the layer count", BandReturn),
     ("transactional Windows SQLite index", Database),
     ("format contract", Format),
@@ -348,6 +353,198 @@ static void Cavern()
     full.Validate();
     Require(Math.Abs(full.Events.Single(item => item.Kind == EventKind.FinalEscape).Time - 52) <= 0.12,
         "The minute trajectory missed its musical cue.");
+}
+
+static void SolGrazing()
+{
+    CheckSolGrazing(false);
+    CheckSolGrazing(true);
+}
+
+static void CheckSolGrazing(bool constantSpeed)
+{
+    var walls = Enumerable.Range(0, 6)
+        .Select(i => new Ring(i, 10 + i * 3, 0.45, i == 5 ? 0.27 : 0, 0, 0.60))
+        .ToArray();
+    var spec = Setup(walls) with
+    {
+        Variant = Variant.Sol, BreakCavernRings = true, SolConstantSpeed = constantSpeed, Duration = 1.5, MaximumSpeed = 33
+    };
+    var replay = Physics.Run(spec);
+    replay.Validate();
+    var passes = replay.Events.Where(e => e.Kind == EventKind.CavernPass).ToArray();
+    Require(passes.Length >= 5 && passes.Take(5).Select(e => e.RingId).SequenceEqual(Enumerable.Range(0, 5)),
+        "The aligned burst must retire five separate walls.");
+    var graze = replay.Events.First(e => e.Kind == EventKind.Impact && e.RingId == 5);
+    Require(graze.Time > passes[4].Time && Math.Abs(Vec.Dot(graze.Normal, graze.Position / graze.Position.Length)) < 0.81 &&
+        graze.Remaining == 1, "The final door lip must bounce without a removal.");
+    var moves = replay.RadialMoves!;
+    Require(moves.Length > 4 && moves[0].Tick / (double)SimulationSpec.TickRate < passes[4].Time &&
+        replay.ContractionAt(graze.Time) > replay.ContractionAt(passes[0].Time),
+        "Compaction must start and accumulate during the burst.");
+
+    for (int i = 0; i * 0.0005 < spec.Duration; i++)
+    {
+        double time = i * 0.0005;
+        int depth = replay.Events.Count(e => (e.Kind is EventKind.CavernPass or EventKind.FinalEscape) && e.Time <= time);
+        if (depth == walls.Length) break;
+        var wall = replay.SolWall(depth, time);
+        var p = replay.At(time).Position;
+        var gate = wall.Aperture(time);
+        double offset = Math.Abs(Geometry.Wrapped(p.Angle - gate.Center));
+        double clearance;
+        if (offset >= gate.Width / 2)
+            clearance = Math.Max(wall.Inner - p.Length, p.Length - wall.Outer);
+        else
+        {
+            clearance = double.PositiveInfinity;
+            foreach (int side in new[] { -1, 1 })
+            {
+                var axis = Vec.Polar(1, gate.Center + side * gate.Width / 2);
+                clearance = Math.Min(clearance, (p - axis * Math.Clamp(Vec.Dot(p, axis), wall.Inner, wall.Outer)).Length);
+            }
+        }
+        Require(clearance >= spec.BallRadius - 1e-7, $"The disk overlaps the live wall at {time:F4}s.");
+    }
+
+    var copy = System.Text.Json.JsonSerializer.Deserialize<Replay>(
+        System.Text.Json.JsonSerializer.Serialize(replay, StudioJson.Options), StudioJson.Options)!;
+    copy.Validate();
+    Require(replay.Hash() == copy.Hash() && replay.Hash() == Physics.Run(spec).Hash(), "Sol replay drifted.");
+}
+
+static void SolConstantSpeed()
+{
+    var spec = Setup(new Ring(0, 10, 0.45, -2.75, 0, 0.36)) with
+    {
+        Variant = Variant.Sol, BreakCavernRings = true, SolConstantSpeed = true, Duration = 0.56,
+        Position = new Vec(0, 8.73), Velocity = new Vec(54, 0), MaximumSpeed = 70,
+        Restitution = 0.6, Friction = 0.5
+    };
+    var replay = Physics.Run(spec);
+    replay.Validate();
+    var hits = replay.Events.Where(e => e.Kind == EventKind.Impact).ToArray();
+    Require(hits.Length >= 4 && hits[0].Intensity < 0.1, "Expected a grazing contact and a series of closed-wall rebounds.");
+    Require(replay.Events.All(e => e.Kind is not (EventKind.CavernPass or EventKind.FinalEscape)),
+        "A closed-wall hit cannot remove the ring.");
+    foreach (var hit in hits)
+    {
+        var outgoing = replay.At(hit.Time + 1e-9).Velocity;
+        Require(Math.Abs(outgoing.Length - 54) < 1e-9, "A rebound altered the speed.");
+        Require(Vec.Dot(outgoing, hit.Normal) / outgoing.Length >= 0.276 - 1e-9,
+            "The ball is still following the wall after a shallow contact.");
+    }
+
+    var validDoor = Physics.Run(spec with { Position = Vec.Zero, Velocity = new Vec(0, 54),
+        Rings = [spec.Rings[0] with { Phase = Math.PI / 2 }] });
+    validDoor.Validate();
+    Require(validDoor.Events.Any(e => e.Kind == EventKind.FinalEscape) &&
+        validDoor.Events.All(e => e.Kind != EventKind.Impact) &&
+        validDoor.At(0.55).Velocity == new Vec(0, 54), "A real passage must keep its direction and speed.");
+}
+
+static void SolMovingDoors()
+{
+    var walls = new[] { new Ring(0, 10, 0.3, 0, 0, 0.6), new Ring(1, 11.55, 0.3, 0, 0, 0.6) };
+    var spec = Setup(walls) with
+    {
+        Variant = Variant.Sol, BreakCavernRings = true, SolConstantSpeed = true, SolEnvelopeRadius = 12.1,
+        Position = new Vec(9.3, 0), Velocity = new Vec(2, 0), BallRadius = 0.25,
+        Duration = 1.2, MaximumSpeed = 2
+    };
+    var open = Physics.Run(spec);
+    open.Validate();
+    var last = open.Events.Single(e => e.Kind == EventKind.FinalEscape);
+    Require(last.Position.Length < walls[1].Outer + spec.BallRadius &&
+        open.ContractionAt(last.Time) > 0.1, "The moving ring must pass the ball before the original radius.");
+    Require(open.Events.All(e => e.Kind != EventKind.Impact) &&
+        open.At(spec.Duration).Position.Length + spec.BallRadius <= spec.SolEnvelopeRadius,
+        "The final crossing must finish in frame without a rebound.");
+
+    var closed = Physics.Run(spec with { Rings = [walls[0], walls[1] with { Phase = Math.PI }] });
+    closed.Validate();
+    Require(closed.Events.Any(e => e.Kind == EventKind.Impact && e.RingId == 1) &&
+        closed.Events.All(e => e.Kind != EventKind.FinalEscape), "A moving solid arc must rebound, not disappear.");
+
+    try
+    {
+        _ = Physics.Run(spec with { Duration = 3 });
+        throw new InvalidOperationException("A trajectory leaving the invisible limit was accepted.");
+    }
+    catch (PhysicsException error) when (error.Message.Contains("protected envelope", StringComparison.Ordinal))
+    {
+        // An incompatible trajectory is rejected instead of bouncing on the invisible limit.
+    }
+}
+
+static void SolScheduledFinale()
+{
+    var spec = StudioJson.Read<SimulationSpec>(Path.Combine(AppContext.BaseDirectory, "sol-cadre-fixe-61.json"));
+    var replay = Physics.Run(spec);
+    replay.Validate();
+
+    var bursts = new List<List<SimulationEvent>>();
+    List<SimulationEvent>? burst = null;
+    foreach (var item in replay.Events)
+    {
+        if (item.Kind == EventKind.Impact)
+        {
+            burst = null;
+            continue;
+        }
+        if (item.Kind is not (EventKind.CavernPass or EventKind.FinalEscape))
+            continue;
+        if (burst is null)
+        {
+            burst = [];
+            bursts.Add(burst);
+        }
+        burst.Add(item);
+    }
+
+    var last = bursts.Last();
+    var finale = last.Last();
+    double Span(List<SimulationEvent> items) => items.Last().Time - items.First().Time;
+    Require(spec.Duration == 61 && spec.Rings.Length > 100 && bursts.Sum(items => items.Count) == spec.Rings.Length &&
+        finale is { Kind: EventKind.FinalEscape, Remaining: 0 } && finale.Time is >= 60.667 and <= 60.95,
+        "Sol must clear the actual stack with at least three video frames left.");
+    Require(Span(bursts.First()) is >= 1 and <= 3 && Span(last) is >= 1 and <= 3 &&
+        replay.Events.Count(item => item.Kind == EventKind.Impact) > 0,
+        "Sol needs two long uninterrupted bursts and real blocking impacts.");
+    const double baseline = 0.6360275408623545;
+    Require(spec.Rings.All(ring => Math.Abs(ring.AngularSpeed / baseline - 1) <= 0.0012) &&
+        spec.Rings.Select(ring => ring.AngularSpeed).Distinct().Count() > 1,
+        "Sol must keep the reference angular rate with only slight desynchronization.");
+    Require(replay.Motion.All(m => m.Position.Length + spec.BallRadius <= spec.SolEnvelopeRadius + 1e-9) &&
+        replay.At(spec.Duration).Position.Length + spec.BallRadius <= spec.SolEnvelopeRadius + 1e-9,
+        "The disk cannot leave the envelope at any point of its piecewise linear trajectory.");
+}
+
+static void SolDeferredSpin()
+{
+    const double inner = 9.85, thickness = 0.30;
+    double corner = inner / 0.42 * Math.Sqrt(1 + 256.0 / 81);
+    Ring[] rings = [new(0, inner + thickness / 2, thickness, 0.2, 0.7, 0.60),
+        new(1, corner + thickness * 1.5 + 0.25, thickness, 0.24, 0.71, 0.59)];
+    var spec = Setup(rings) with
+    {
+        Variant = Variant.Sol, BreakCavernRings = true, SolConstantSpeed = true, SolEnvelopeRadius = inner,
+        Position = Vec.Zero, Velocity = new Vec(2, 0), BallRadius = 0.25,
+        MaximumSpeed = 2, Duration = 0.9
+    };
+    var replay = Physics.Run(spec);
+    replay.Validate();
+    double delayed = replay.SolWall(1, 0.05).Angle(0.05);
+    Require(Math.Abs(delayed - rings[1].Phase) < 1e-9, "A fully hidden ring started rotating.");
+    Require(replay.SolWall(1, 0.5).Angle(0.5) > delayed,
+        "An arriving ring did not start spinning.");
+    double start = 0.25 / (2 * 0.78);
+    double before = replay.SolWall(1, start - 1e-5).Angle(start - 1e-5);
+    double after = replay.SolWall(1, start + 1e-5).Angle(start + 1e-5);
+    Require(after > before && after - before < 0.00002, "Starting one ring must not jump its angle.");
+    Require(replay.Motion.All(m => m.Position.Length + spec.BallRadius <= inner) &&
+        replay.At(spec.Duration).Position.Length + spec.BallRadius <= inner &&
+        replay.Events.All(e => e.Kind != EventKind.Impact), "The geometric limit must not supply a rebound.");
 }
 
 static void Database()
